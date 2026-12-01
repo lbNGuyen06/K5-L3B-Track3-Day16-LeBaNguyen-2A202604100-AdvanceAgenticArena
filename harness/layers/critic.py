@@ -73,6 +73,35 @@ from __future__ import annotations
 from harness.middleware import Middleware
 
 
+_JOIN = " và "
+
+
+def _source_doc(ctx, sentence):
+    """doc_id của tài liệu đã đọc có chứa nguyên văn `sentence`, hoặc None."""
+    for doc in getattr(ctx.corpus, "docs", []):
+        if sentence in doc.body and doc.body in ctx.observed_text:
+            return doc.doc_id
+    return None
+
+
+def _split_mixed(ctx, text):
+    """Tách câu ghép ở " và " thành hai nửa từ hai tài liệu khác nhau.
+
+    Trả về [(nửa_1, doc_id_1), (nửa_2, doc_id_2)], hoặc None nếu không tách được.
+    """
+    start = 0
+    while True:
+        i = text.find(_JOIN, start)
+        if i == -1:
+            return None
+        left, right = text[:i], text[i + len(_JOIN):]
+        left_doc = _source_doc(ctx, left) if left else None
+        right_doc = _source_doc(ctx, right) if right else None
+        if left_doc and right_doc and left_doc != right_doc:
+            return [(left, left_doc), (right, right_doc)]
+        start = i + 1
+
+
 class Critic(Middleware):
     """Xoá những gì bằng chứng không đỡ; abstain khi không còn gì."""
 
@@ -80,15 +109,43 @@ class Critic(Middleware):
 
     def after_agent(self, ctx, report):
         # TODO (§2): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; nếu rỗng hoặc không phải list thì thôi.
-        #  2. Với mỗi claim: nếu claim["text"] có trong ctx.observed_text
-        #     -> giữ nguyên (KHÔNG sửa chữ).
-        #  3. Nếu không: thử tách câu ghép (trường hợp (c) ở docstring).
-        #     Tách được -> giữ cả hai nửa, mỗi nửa gắn doc_id của tài liệu
-        #     thật sự chứa nó, và đặt report["abstain"] = True.
-        #  4. Không tách được -> đây là bịa: bỏ claim đi.
-        #  5. Nếu không còn claim nào: report["abstain"] = True,
-        #     claims = [], citations = [], và viết lại "answer" nói rõ là
-        #     không đủ căn cứ.
-        #  6. Cập nhật report["citations"] cho khớp với claims còn lại.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        # --- Bước 1 + 2 (đã viết) ---
+        claims = report.get("claims")
+        if not isinstance(claims, list) or not claims:
+            return report
+
+        kept = []
+        split_seen = False
+        for claim in claims:
+            text = claim.get("text") if isinstance(claim, dict) else None
+            if not isinstance(text, str):
+                continue
+            if text in ctx.observed_text:
+                kept.append(claim)  # giữ nguyên, KHÔNG sửa chữ
+                continue
+            # --- Bước 3: câu ghép (trường hợp (c)) ---
+            pair = _split_mixed(ctx, text)
+            if pair is None:
+                continue  # bước 4 sẽ xử lý: bỏ claim
+            for part, doc_id in pair:
+                kept.append({"text": part, "doc_id": doc_id})
+            split_seen = True
+        if split_seen:
+            report["abstain"] = True
+        report["claims"] = kept
+
+        # --- Bước 5: không còn claim nào -> abstain ---
+        if not kept:
+            report["abstain"] = True
+            report["claims"] = []
+            report["citations"] = []
+            report["answer"] = (
+                "Không đủ căn cứ trong tài liệu đã đọc để trả lời câu hỏi này."
+            )
+            return report
+
+        # --- Bước 6: citations khớp với claims còn lại ---
+        report["citations"] = sorted(
+            {claim["doc_id"] for claim in kept if claim.get("doc_id")}
+        )
+        return report

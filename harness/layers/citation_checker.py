@@ -69,15 +69,51 @@ class CitationChecker(Middleware):
 
     def after_agent(self, ctx, report):
         # TODO (§11): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; bỏ qua nếu rỗng hoặc ctx.corpus là None.
-        #  2. Với mỗi claim, gọi ctx.corpus.get(claim["doc_id"]).
-        #     Nếu tài liệu tồn tại VÀ claim["text"] khớp NGUYÊN VĂN một
-        #     DÒNG trong body của nó (không phải chỉ "nằm trong body")
-        #     -> trích dẫn đã đúng, giữ nguyên claim.
-        #  3. Nếu không: tìm trong ctx.corpus.docs tài liệu đầu tiên thoả
-        #     doc.body in ctx.observed_text  và  claim["text"] khớp
-        #     nguyên văn một DÒNG của doc.body -> đó là nguồn thật.
-        #     Đổi doc_id sang nó, GIỮ NGUYÊN text.
-        #  4. Không tìm được nguồn nào -> để `critic` xử lý, đừng bịa doc_id.
-        #  5. Cập nhật report["citations"] = danh sách doc_id đã sắp xếp.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        # --- Bước 1 (đã viết) ---
+        claims = report.get("claims")
+        if not isinstance(claims, list) or not claims or ctx.corpus is None:
+            return report
+
+        # --- Bước 2 (đã viết) ---
+        # Claim đã trích đúng một DÒNG của tài liệu nó gắn vào -> đúng.
+        # Các claim còn lại đưa sang `unresolved`, bước 3 sẽ xử lý.
+        resolved = []
+        unresolved = []
+        for claim in claims:
+            if not isinstance(claim, dict):
+                unresolved.append(claim)
+                continue
+            doc_id = claim.get("doc_id")
+            text = claim.get("text")
+            doc = ctx.corpus.get(doc_id) if isinstance(doc_id, str) else None
+            if doc is not None and isinstance(text, str) and text in doc.body.splitlines():
+                resolved.append(claim)
+            else:
+                unresolved.append(claim)
+
+        # --- Bước 3 (đã viết) ---
+        # Tìm tài liệu ĐÃ ĐỌC NGUYÊN VẸN (doc.body in observed_text) có chứa
+        # đúng câu này trong một dòng. Tìm được -> đổi doc_id, GIỮ NGUYÊN text.
+        # Không tìm được -> để nguyên cho `critic` (bước 4).
+        still_unresolved = []
+        for claim in unresolved:
+            source = None
+            if isinstance(claim, dict) and isinstance(claim.get("text"), str) and claim["text"]:
+                for doc in ctx.corpus.docs:
+                    if doc.body in ctx.observed_text and claim["text"] in doc.body.splitlines():
+                        source = doc
+                        break
+            if source is None:
+                still_unresolved.append(claim)  # bước 4: không bịa doc_id
+            else:
+                claim["doc_id"] = source.doc_id
+                resolved.append(claim)
+        report["claims"] = resolved + still_unresolved
+
+        # --- Bước 5 (đã viết) ---
+        # citations khớp với các claim hiện có (chỉ lấy doc_id có giá trị).
+        report["citations"] = sorted(
+            {claim["doc_id"] for claim in report["claims"]
+             if isinstance(claim, dict) and isinstance(claim.get("doc_id"), str)}
+        )
+        return report
